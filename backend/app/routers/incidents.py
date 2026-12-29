@@ -73,8 +73,8 @@ def _trigger_critical_incident_ticket(db: Session, incident: models.Incident) ->
     """Fires the "auto-ticket + auto-alert on critical incident" side effects
     (TODO_SPEC.md §2, "אוטומציית שטח (ERP & Alerts)"): a real Mitigation_Tasks row
     (so it shows up on the mitigation board like any other task), a simulated
-    ERP/maintenance ticket (app/integrations/erp.py:open_maintenance_ticket), and a
-    simulated Push/SMS/Email alert to the active Notification_Recipients
+    ERP/maintenance ticket (app/integrations/erp.py:open_maintenance_ticket), and an
+    alert to the active Notification_Recipients (internal email; SMS/Push simulated)
     (services/notifications.dispatch_critical_incident_alert). No-op below CRITICAL
     severity, or if notifications are disabled (settings.notifications_enabled) —
     same graceful-degradation convention as routers/notifications.py, but this is a

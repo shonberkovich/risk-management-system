@@ -72,7 +72,7 @@ test.describe("Notifications", () => {
     await expect(row.getByText("פעיל")).toBeVisible();
   });
 
-  test("dispatch: sends when there is an active alert (accepting the confirm), otherwise the button stays disabled", async ({
+  test("dispatch: sends what is waiting (accepting the confirm), otherwise the button stays disabled", async ({
     page,
   }) => {
     await login(page, ROLE_CREDENTIALS.ADMIN);
@@ -88,14 +88,19 @@ test.describe("Notifications", () => {
     if (isDisabled) {
       test.info().annotations.push({
         type: "note",
-        description: "No active threshold alerts right now — dispatch correctly disabled, not force-sent.",
+        description: "Nothing waiting to be sent right now — dispatch correctly disabled, not force-sent.",
       });
-      await expect(page.getByText("אין כרגע התראות סף פעילות הממתינות לניתוב.")).toBeVisible();
+      // Either no active alerts, all sent in the last 24h, or none has a reachable target.
+      await expect(
+        page
+          .getByText(/אין כרגע התראות סף פעילות הממתינות לניתוב|כולן כבר נשלחו ב-24 השעות האחרונות|לאיש: אין משתמש/)
+          .first(),
+      ).toBeVisible();
     } else {
       await sendButton.click();
       const confirmDialog = page.getByRole("dialog", { name: "שליחת התראות" });
       await confirmDialog.getByRole("button", { name: "שליחה" }).click();
-      await expect(page.getByText(/נשלחו \d+ התראות \(מדומות\)\./)).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByText(/לתיב(ת|ות) הדואר במערכת( ·|$)|(הודמה|הודמו) \(SMS\/Push\)/).first()).toBeVisible({ timeout: 15_000 });
     }
   });
 });

@@ -80,6 +80,9 @@ export default function NotificationRecipientDialog({
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["notification-recipients"] });
+      // Routing changed, so who would get each alert did too.
+      queryClient.invalidateQueries({ queryKey: ["notifications-preview"] });
+      queryClient.invalidateQueries({ queryKey: ["nav-notifications-preview"] });
       onClose();
     },
   });
@@ -192,6 +195,10 @@ export default function NotificationRecipientDialog({
                   />
                 ))}
               </FormGroup>
+              <Typography variant="caption" color="text.secondary" display="block">
+                אימייל נכנס לתיבת הדואר במערכת של המשתמש עם הכתובת הזו. אם אין משתמש כזה, הוא נשלח לכל
+                המשתמשים הפעילים בתפקיד שנבחר. SMS ו-Push הם הדמיה בלבד ונרשמים רק ביומן.
+              </Typography>
             </Grid>
             <Grid item xs={12} sm={5}>
               <FormControlLabel

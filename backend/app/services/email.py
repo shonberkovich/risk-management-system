@@ -309,7 +309,7 @@ def send_email(
     `is_system_email` (TODO_SPEC.md "משימה 20" step 2/3) defaults False for every
     normal caller. `services/notifications.py`'s dispatch->internal-email bridge
     is the one caller that passes `is_system_email=True`, when it turns an already
-    routed/"sent" (simulated) notification into a real internal Email for an
+    routed notification into a real internal Email for an
     internal recipient — see that module's docstring and models.Email.
     is_system_email's docstring. Deliberately routed through this exact function
     (not a parallel write path) so a system-generated email gets the exact same

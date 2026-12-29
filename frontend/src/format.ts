@@ -46,6 +46,9 @@ export const formatDateTime = (value: string) =>
     minute: "2-digit",
   });
 
+export const formatTime = (value: string) =>
+  parseServerDate(value).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" });
+
 export const ASSET_TYPE_LABELS: Record<string, string> = {
   LOGISTICS_CENTER: "מרכז לוגיסטי",
   OFFICE_BUILDING: "מבנה משרדים",

@@ -4,6 +4,10 @@ tests for GET /api/notifications/preview and POST /api/notifications/dispatch
 (TODO_SPEC.md §9, "בדיקות Backend"). Notification_Recipients CRUD and Notification_Log
 are already covered by test_api_notification_recipients.py / test_api_notification_log.py;
 critical-incident dispatch is covered end-to-end by test_api_incidents.py."""
+from datetime import timedelta
+
+import pytest
+
 from app import models
 from app.services import notifications
 from tests.conftest import auth_headers
@@ -69,7 +73,7 @@ def test_build_notifications_uses_default_recipients_when_table_empty(db, make_p
     assert all(r["recipient_role"] in ("RISK_MANAGER", "CFO") for r in routed)
 
 
-def test_dispatch_notifications_persists_log_rows_and_marks_simulated(db, make_property, make_risk_profile):
+def test_dispatch_notifications_persists_log_rows_and_marks_undeliverable(db, make_property, make_risk_profile):
     db.add(models.NotificationRecipient(
         role="risk_officer", display_name="קצין סיכונים", email="ro@example.com",
         phone="+972-50-111", channels="EMAIL", min_severity="warning", is_active=True,
@@ -82,10 +86,10 @@ def test_dispatch_notifications_persists_log_rows_and_marks_simulated(db, make_p
 
     dispatched = notifications.dispatch_notifications(db, geo_exposure_threshold_ratio=0.1)
     assert dispatched
-    assert all(n["status"] == "simulated" for n in dispatched)
+    assert all(n["status"] == "undeliverable" for n in dispatched)  # nobody holds that email or role
 
     log_rows = db.query(models.NotificationLog).all()
-    assert len(log_rows) == len(dispatched)
+    assert [r.status for r in log_rows] == ["undeliverable"] * len(dispatched)
 
 
 def test_build_critical_incident_alert_shape(db, make_property, make_incident):
@@ -159,9 +163,8 @@ def test_dispatch_notifications_creates_internal_email_for_matching_internal_rec
     db, make_user, make_property, make_risk_profile
 ):
     """A Notification_Recipients row whose `email` matches a real Users.email row is
-    "internal" — the EMAIL-channel notification must also land as a real Email in
-    that user's own INBOX, on top of the unchanged simulated-log/Notification_Log
-    behavior (see next test)."""
+    "internal" — the EMAIL-channel notification must land as a real Email in that
+    user's own INBOX."""
     officer = make_user(role="RISK_OFFICER", email="ro@example.com")
     db.add(models.NotificationRecipient(
         role="risk_officer", display_name="קצין סיכונים", email="ro@example.com",
@@ -196,10 +199,8 @@ def test_dispatch_notifications_creates_internal_email_for_matching_internal_rec
 def test_dispatch_notifications_skips_internal_email_for_unmatched_recipient(
     db, make_property, make_risk_profile
 ):
-    """DEFAULT_RECIPIENTS' example.local addresses (and any Notification_Recipients
-    row whose email doesn't match a real Users row) must never trigger the bridge —
-    the simulated-log/Notification_Log behavior alone still covers them, exactly as
-    before this feature existed."""
+    """With no user holding the email or the role, no internal email is created and the
+    record says so instead of claiming it was sent."""
     near_a = make_property(latitude=32.000, longitude=34.000, replacement_value=10_000_000)
     near_b = make_property(latitude=32.001, longitude=34.000, replacement_value=10_000_000)
     make_risk_profile(near_a.property_id, mfl_amount=5_000_000)
@@ -208,7 +209,9 @@ def test_dispatch_notifications_skips_internal_email_for_unmatched_recipient(
 
     dispatched = notifications.dispatch_notifications(db, geo_exposure_threshold_ratio=0.1)
     assert dispatched
-    assert all(n["status"] == "simulated" for n in dispatched)  # unchanged existing behavior
+    assert all(
+        n["status"] == ("undeliverable" if n["channel"] == "EMAIL" else "simulated") for n in dispatched
+    )
 
     assert db.query(models.Email).count() == 0
     assert db.query(models.User).filter_by(email=notifications.SYSTEM_USER_EMAIL).count() == 0
@@ -217,9 +220,7 @@ def test_dispatch_notifications_skips_internal_email_for_unmatched_recipient(
 def test_dispatch_notifications_still_writes_notification_log_when_bridge_fires(
     db, make_user, make_property, make_risk_profile
 ):
-    """The internal-email bridge is additive: NotificationLog rows and the
-    status="simulated" result are still produced exactly as before, even for a
-    notification that also gets bridged into a real inbox."""
+    """A notification delivered to an inbox is logged too, as "delivered"."""
     make_user(role="RISK_OFFICER", email="ro2@example.com")
     db.add(models.NotificationRecipient(
         role="risk_officer", display_name="קצין סיכונים", email="ro2@example.com",
@@ -232,8 +233,8 @@ def test_dispatch_notifications_still_writes_notification_log_when_bridge_fires(
     db.commit()
 
     dispatched = notifications.dispatch_notifications(db, geo_exposure_threshold_ratio=0.1)
-    assert all(n["status"] == "simulated" for n in dispatched)
-    assert db.query(models.NotificationLog).count() == len(dispatched)
+    assert all(n["status"] == "delivered" for n in dispatched)
+    assert [r.status for r in db.query(models.NotificationLog)] == ["delivered"] * len(dispatched)
     assert db.query(models.Email).count() >= 1  # the bridge also fired
 
 
@@ -289,7 +290,7 @@ def test_system_user_is_created_lazily_once_and_reused(db, make_user, make_prope
     db.commit()
 
     notifications.dispatch_notifications(db, geo_exposure_threshold_ratio=0.1)
-    notifications.dispatch_notifications(db, geo_exposure_threshold_ratio=0.1)
+    notifications.dispatch_notifications(db, geo_exposure_threshold_ratio=0.1, force=True)
 
     system_users = db.query(models.User).filter_by(email=notifications.SYSTEM_USER_EMAIL).all()
     assert len(system_users) == 1
@@ -313,3 +314,180 @@ def test_bridge_never_emails_the_system_user_itself(db, make_property, make_risk
     notifications.dispatch_notifications(db, geo_exposure_threshold_ratio=0.1)
 
     assert db.query(models.Email).count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Resolving recipients to people, delivery status, and no duplicates
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def add_recipient(db):
+    def _add(role="risk_manager", email="risk.manager@example-rmis.local", channels="EMAIL", **overrides):
+        db.add(models.NotificationRecipient(**{
+            "role": role, "display_name": "נמען כללי", "email": email, "phone": "+972-50-1",
+            "channels": channels, "min_severity": "warning", "is_active": True, **overrides,
+        }))
+        db.commit()
+    return _add
+
+
+@pytest.fixture()
+def open_alert(make_property, make_incident):
+    """One property at the open-incident threshold: a single warning alert."""
+    prop = make_property()
+    for _ in range(3):
+        make_incident(prop.property_id)
+    return prop
+
+
+def _inbox(db, user) -> list[models.EmailRecipient]:
+    return db.query(models.EmailRecipient).filter_by(user_id=user.user_id, folder="INBOX").all()
+
+
+def test_generic_recipient_reaches_every_active_user_with_its_role(db, make_user, add_recipient, open_alert):
+    managers = [make_user(role="RISK_MANAGER"), make_user(role="RISK_MANAGER")]
+    inactive = make_user(role="RISK_MANAGER", is_active=False)
+    cfo = make_user(role="CFO")
+    add_recipient()
+
+    dispatched = notifications.dispatch_notifications(db)
+
+    assert [(n["recipient_name"], n["contact"], n["recipient_role"], n["delivery"], n["status"]) for n in dispatched] == [
+        (u.full_name, u.email, "RISK_MANAGER", "inbox", "delivered") for u in managers
+    ]
+    for user in managers:
+        (row,) = _inbox(db, user)
+        assert row.email.subject == dispatched[0]["title"]
+        assert open_alert.name in row.email.body_html
+    assert _inbox(db, inactive) == _inbox(db, cfo) == []
+
+
+def test_email_match_wins_over_role_and_ignores_case(db, make_user, add_recipient, open_alert):
+    named = make_user(role="CFO", email="Dana@Example.com")
+    make_user(role="RISK_MANAGER")
+    add_recipient(email="dana@example.COM")
+
+    (sent,) = notifications.dispatch_notifications(db)
+    assert sent["contact"] == named.email
+    assert len(_inbox(db, named)) == 1
+
+
+def test_inactive_email_match_falls_back_to_role(db, make_user, add_recipient, open_alert):
+    make_user(role="RISK_MANAGER", email="gone@example.com", is_active=False)
+    active = make_user(role="RISK_MANAGER")
+    add_recipient(email="gone@example.com")
+
+    (sent,) = notifications.dispatch_notifications(db)
+    assert sent["contact"] == active.email
+
+
+def test_user_behind_several_recipients_gets_one_email(db, make_user, add_recipient, open_alert):
+    manager = make_user(role="RISK_MANAGER", email="rm@example.com")
+    add_recipient()
+    add_recipient(email="rm@example.com", channels="EMAIL,SMS")
+
+    dispatched = notifications.dispatch_notifications(db)
+    assert sorted(n["channel"] for n in dispatched) == ["EMAIL", "SMS"]
+    assert len(_inbox(db, manager)) == 1
+
+
+def test_one_failed_email_does_not_lose_the_others(client, db, make_user, add_recipient, open_alert, monkeypatch):
+    first, second = make_user(role="RISK_MANAGER"), make_user(role="RISK_MANAGER")
+    add_recipient(channels="EMAIL,PUSH")
+    real_send = notifications.email_service.send_email
+
+    def flaky(db, sender_id, email_in, **kwargs):
+        if email_in.to == [first.user_id]:
+            db.add(models.Email(sender_id=sender_id, subject="חצי", body_html=""))
+            db.flush()
+            raise RuntimeError("boom")
+        return real_send(db, sender_id, email_in, **kwargs)
+
+    monkeypatch.setattr(notifications.email_service, "send_email", flaky)
+    headers = auth_headers(second)
+    resp = client.post("/api/notifications/dispatch", headers=headers)
+    assert resp.status_code == 200
+    assert [n["status"] for n in resp.json()] == ["failed", "delivered", "simulated"]
+    assert [r.status for r in db.query(models.NotificationLog).order_by(models.NotificationLog.log_id)] == [
+        "failed", "delivered", "simulated"
+    ]
+    assert _inbox(db, first) == [] and len(_inbox(db, second)) == 1
+    assert db.query(models.Email).count() == 1  # the half-written one was rolled back
+
+    # Only the failed one is retried.
+    monkeypatch.setattr(notifications.email_service, "send_email", real_send)
+    retried = client.post("/api/notifications/dispatch", headers=headers).json()
+    assert [(n["contact"], n["status"]) for n in retried] == [(first.email, "delivered")]
+
+
+def test_dispatch_skips_already_sent_unless_forced(client, db, make_user, add_recipient, open_alert):
+    manager = make_user(role="RISK_MANAGER")
+    headers = auth_headers(manager)
+    add_recipient(channels="EMAIL,SMS")
+
+    preview = client.get("/api/notifications/preview", headers=headers).json()
+    assert [(n["delivery"], n["last_sent_at"], n["status"]) for n in preview] == [
+        ("inbox", None, None), ("simulated", None, None)
+    ]
+    assert len(client.post("/api/notifications/dispatch", headers=headers).json()) == 2
+
+    assert all(n["last_sent_at"] for n in client.get("/api/notifications/preview", headers=headers).json())
+    assert client.post("/api/notifications/dispatch", headers=headers).json() == []
+    assert len(_inbox(db, manager)) == 1
+
+    assert len(client.post("/api/notifications/dispatch?force=true", headers=headers).json()) == 2
+    assert len(_inbox(db, manager)) == 2
+
+
+def test_changed_alert_counts_as_new(db, make_user, make_incident, add_recipient, open_alert):
+    make_user(role="RISK_MANAGER")
+    add_recipient()
+    assert len(notifications.dispatch_notifications(db)) == 1
+    make_incident(open_alert.property_id)  # value 3 -> 4
+    assert len(notifications.dispatch_notifications(db)) == 1
+    assert notifications.dispatch_notifications(db) == []
+
+
+def test_alert_is_sent_again_after_the_window(db, make_user, add_recipient, open_alert):
+    make_user(role="RISK_MANAGER")
+    add_recipient()
+    notifications.dispatch_notifications(db)
+    db.query(models.NotificationLog).one().sent_at = (
+        models.utcnow() - notifications.RESEND_WINDOW - timedelta(minutes=1)
+    )
+    db.commit()
+
+    assert notifications.build_notifications(db)[0]["last_sent_at"] is None
+    assert len(notifications.dispatch_notifications(db)) == 1
+
+
+def test_unreachable_and_old_fake_address_rows_never_block(db, make_user, add_recipient, open_alert):
+    add_recipient()
+    (sent,) = notifications.dispatch_notifications(db)
+    assert (sent["delivery"], sent["status"], sent["contact"]) == (
+        "unreachable", "undeliverable", "risk.manager@example-rmis.local"
+    )
+    # Before this fix the same send was logged as "simulated".
+    db.query(models.NotificationLog).one().status = "simulated"
+    db.commit()
+    assert notifications.build_notifications(db)[0]["last_sent_at"] is None
+
+    make_user(role="RISK_MANAGER")
+    assert [n["status"] for n in notifications.dispatch_notifications(db)] == ["delivered"]
+
+
+def test_critical_incident_alert_is_never_deduplicated(db, make_user, make_property, make_incident, add_recipient):
+    manager = make_user(role="RISK_MANAGER")
+    add_recipient()
+    incident = make_incident(make_property().property_id, severity_level="CRITICAL")
+    for _ in range(2):
+        assert [n["status"] for n in notifications.dispatch_critical_incident_alert(db, incident)] == ["delivered"]
+    assert len(_inbox(db, manager)) == 2
+
+
+def test_concentration_message_is_true_at_the_threshold(db, open_alert):
+    (alert,) = notifications.calculate_alerts(db)
+    assert alert["value"] == alert["threshold"] == 3
+    assert "הגיע לסף המוגדר (3)" in alert["message"]
+    assert "מעל הסף" not in alert["message"]

@@ -40,8 +40,9 @@ export default function Layout({ children }: { children: ReactNode }) {
       // EmailComposeModal/Mitigation — both already fetch the same list). Falls back to a
       // generic label rather than issuing a fresh network call just to label a toast.
       const sender = queryClient.getQueryData<User[]>(["users"])?.find((u) => u.user_id === payload.sender_id);
-      const senderLabel = sender?.full_name ?? `משתמש #${payload.sender_id}`;
-      setToast(`מייל חדש מ-${senderLabel}: ${payload.subject}`);
+      // The system sender (alert emails) isn't in the users list, so it has no name here.
+      const from = sender ? ` מ-${sender.full_name}` : "";
+      setToast(`מייל חדש${from}: ${payload.subject}`);
     },
     [queryClient],
   );

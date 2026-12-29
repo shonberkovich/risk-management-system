@@ -5,15 +5,14 @@ from app import models
 from tests.conftest import auth_headers
 
 
-def test_dispatch_writes_notification_log_rows(client, make_user, db):
+def test_dispatch_writes_notification_log_rows(client, make_user, make_property, make_incident, db):
     admin = make_user(role="ADMIN", email="admin-notiflog@example.com")
-    # Whether calculate_alerts finds any threshold-crossing alerts depends on demo
-    # data this test doesn't control; seeding a recipient just ensures routing is
-    # deterministic for whatever alerts (possibly zero) do get generated — either
-    # way, dispatched notifications and log rows must match 1:1.
+    prop = make_property()
+    for _ in range(3):
+        make_incident(prop.property_id)
     db.add(models.NotificationRecipient(
         role="risk_officer", display_name="קצין סיכונים", email="ro@example.com",
-        phone="+972-50-111", channels="EMAIL", min_severity="warning", is_active=True,
+        phone="+972-50-111", channels="EMAIL,SMS", min_severity="warning", is_active=True,
     ))
     db.commit()
 
@@ -26,12 +25,11 @@ def test_dispatch_writes_notification_log_rows(client, make_user, db):
     log_rows = log_resp.json()
 
     # Every dispatched notification must be reflected in the log, one row each.
-    assert len(log_rows) == len(dispatched)
-    if dispatched:
-        row = log_rows[0]
-        assert row["status"] == "simulated"
-        assert "sent_at" in row
-        assert isinstance(row["property_ids"], list)
+    assert {(r["channel"], r["status"]) for r in dispatched} == {("EMAIL", "undeliverable"), ("SMS", "simulated")}
+    assert {(r["channel"], r["status"]) for r in log_rows} == {("EMAIL", "undeliverable"), ("SMS", "simulated")}
+    assert len(log_rows) == len(dispatched) == 2
+    assert log_rows[0]["property_ids"] == [prop.property_id]
+    assert "sent_at" in log_rows[0]
 
 
 def test_notification_log_requires_notifications_role(client, make_user):
@@ -61,5 +59,6 @@ def test_notification_log_orders_most_recent_first(client, make_user, db):
 
     resp = client.get("/api/notifications/log", headers=auth_headers(admin))
     assert resp.status_code == 200
+    assert {row["recipient_role"] for row in resp.json()} == {"RISK_MANAGER", "CFO"}  # legacy lowercase
     titles = [row["title"] for row in resp.json()]
     assert titles.index("חדש") < titles.index("ישן")

@@ -1193,6 +1193,12 @@ export const streamPropertyExplanation = async (
 export type NotificationChannel = "EMAIL" | "SMS" | "PUSH";
 export type NotificationSeverity = "warning" | "critical";
 
+/** How a routed alert reaches its target: "inbox" = a real user's mailbox in this app
+ * (Emails.tsx), "simulated" = logged only (SMS/Push), "unreachable" = no matching user. */
+export type NotificationDelivery = "inbox" | "simulated" | "unreachable";
+/** Outcome of a send. Log rows from before the inbox delivery existed are all "simulated". */
+export type NotificationStatus = "delivered" | "simulated" | "undeliverable" | "failed";
+
 export interface NotificationPreview {
   recipient_role: string;
   recipient_name: string;
@@ -1205,7 +1211,10 @@ export interface NotificationPreview {
   property_ids: number[];
   value: number;
   threshold: number;
-  status: string | null;
+  status: NotificationStatus | null;
+  delivery: NotificationDelivery;
+  /** When the same alert already went to this target in the last 24h; null = not sent yet. */
+  last_sent_at: string | null;
 }
 
 export interface NotificationLogEntry {
@@ -1221,7 +1230,7 @@ export interface NotificationLogEntry {
   property_ids: number[];
   value: number;
   threshold: number;
-  status: string;
+  status: NotificationStatus;
   sent_at: string;
 }
 
@@ -1258,8 +1267,10 @@ export interface NotificationRecipientUpdate {
 
 export const previewNotifications = () =>
   api.get<NotificationPreview[]>("/notifications/preview").then((r) => r.data);
-export const dispatchNotifications = () =>
-  api.post<NotificationPreview[]>("/notifications/dispatch").then((r) => r.data);
+/** Sends only what wasn't sent yet (`force` re-sends everything) and returns the records
+ * actually sent, each with its resulting `status`. */
+export const dispatchNotifications = (force = false) =>
+  api.post<NotificationPreview[]>("/notifications/dispatch", null, { params: { force } }).then((r) => r.data);
 export const fetchNotificationLog = (limit = 200) =>
   api.get<NotificationLogEntry[]>("/notifications/log", { params: { limit } }).then((r) => r.data);
 export const fetchNotificationRecipients = () =>

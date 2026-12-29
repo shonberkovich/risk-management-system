@@ -90,3 +90,13 @@ def test_non_admin_cannot_create_recipient(client, make_user):
         },
     )
     assert resp.status_code == 403
+
+
+def test_legacy_lowercase_role_is_listed_in_upper_case(client, make_user, db):
+    db.add(models.NotificationRecipient(
+        role="risk_manager", display_name="מנהל הסיכונים", email="risk.manager@example-rmis.local",
+        phone="+972-50-111", channels="EMAIL", min_severity="warning", is_active=True,
+    ))
+    db.commit()
+    resp = client.get("/api/notifications/recipients", headers=auth_headers(make_user(role="ADMIN")))
+    assert [r["role"] for r in resp.json()] == ["RISK_MANAGER"]
