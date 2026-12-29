@@ -23,8 +23,3 @@ services:
       # tier's monthly compute hours (scheduled emails go out up to 15 min late).
       - key: SCHEDULED_EMAIL_POLL_SECONDS
         value: "900"
-      # services/keepalive.py: self-ping every 10 min, 08:00-20:00 Israel time.
-      - key: KEEPALIVE_START_HOUR
-        value: "8"
-      - key: KEEPALIVE_END_HOUR
-        value: "20"

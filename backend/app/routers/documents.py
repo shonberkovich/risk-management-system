@@ -99,7 +99,7 @@ async def upload_document(
     if len(file_bytes) > _MAX_UPLOAD_BYTES:
         raise HTTPException(400, f"הקובץ חורג מהגודל המרבי המותר ({_MAX_UPLOAD_BYTES // (1024 * 1024)}MB)")
 
-    upload_result = storage.upload_file(file_bytes, file.filename, entity_type, entity_id)
+    upload_result = storage.upload_file(file_bytes, file.filename, entity_type, entity_id, db)
 
     document = models.Document(
         entity_type=entity_type,
@@ -140,7 +140,7 @@ def delete_document(
     document = db.get(models.Document, document_id)
     if not document:
         raise HTTPException(404, "Document not found")
-    storage.delete_file(document.s3_url)  # no-op (returns False) if the file is already gone
+    storage.delete_file(document.s3_url, db)  # no-op (returns False) if the file is already gone
     db.delete(document)
     db.commit()
 
@@ -167,16 +167,17 @@ def download_document(
     key: str = Query(...),
     expires: int = Query(...),
     token: str = Query(...),
+    db: Session = Depends(get_db),
 ):
     """Serves the actual file bytes — the read-side counterpart to
     /api/documents/{document_id}/signed-url. Validates the token+expiry before
-    touching disk, exactly as /api/media/download does for incident media."""
+    reading storage, exactly as /api/media/download does for incident media."""
     if not storage.is_signed_url_valid(key, expires, token):
         raise HTTPException(403, "קישור ההורדה אינו תקף או שפג תוקפו")
 
-    dest = storage.resolve_key(key)
-    if dest is None or not dest.exists():
+    content = storage.read_file(key, db)
+    if content is None:
         raise HTTPException(404, "הקובץ לא נמצא באחסון")
 
     content_type = storage.ALLOWED_CONTENT_TYPES.get(key.rsplit(".", 1)[-1].lower(), "application/octet-stream")
-    return Response(content=dest.read_bytes(), media_type=content_type)
+    return Response(content=content, media_type=content_type)

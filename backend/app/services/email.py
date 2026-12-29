@@ -529,7 +529,7 @@ def add_attachments(
     with EmailRecipient rows."""
     attachments = []
     for filename, file_bytes in files:
-        upload_result = storage.upload_file(file_bytes, filename, "EMAIL", email.email_id)
+        upload_result = storage.upload_file(file_bytes, filename, "EMAIL", email.email_id, db)
         attachment = models.EmailAttachment(
             email_id=email.email_id,
             file_path=upload_result.storage_key,

@@ -1,7 +1,8 @@
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (
-    BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Numeric, SmallInteger, Unicode,
+    BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, LargeBinary, Numeric, SmallInteger,
+    Unicode,
     UnicodeText, UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -306,6 +307,19 @@ class RolePermission(Base):
     role: Mapped[str] = mapped_column(Unicode(30))
     permission_key: Mapped[str] = mapped_column(Unicode(100))
     description: Mapped[str | None] = mapped_column(Unicode(200), nullable=True)
+
+
+class StoredFile(Base):
+    """The bytes of one uploaded file, keyed by the storage_key that Documents.s3_url /
+    Incident_Media.file_path / Email_Attachments.file_path hold. The cloud server's disk
+    is wiped on every restart, so services/storage.py keeps the durable copy here. A
+    separate table, so listing documents or media never loads file contents."""
+    __tablename__ = "Stored_Files"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    storage_key: Mapped[str] = mapped_column(Unicode(500), unique=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
 
 class Document(Base):

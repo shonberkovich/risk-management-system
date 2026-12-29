@@ -76,7 +76,7 @@ async def upload_incident_media(
     if len(file_bytes) > _MAX_UPLOAD_BYTES:
         raise HTTPException(400, f"הקובץ חורג מהגודל המרבי המותר ({_MAX_UPLOAD_BYTES // (1024 * 1024)}MB)")
 
-    upload_result = storage.upload_file(file_bytes, file.filename, "INCIDENT", incident_id)
+    upload_result = storage.upload_file(file_bytes, file.filename, "INCIDENT", incident_id, db)
 
     captured_at = models.utcnow()
     gps_latitude: float | None = None
@@ -127,7 +127,7 @@ def delete_incident_media(
     media = db.get(models.IncidentMedia, media_id)
     if not media:
         raise HTTPException(404, "Media not found")
-    storage.delete_file(media.file_path)  # no-op (returns False) if the file is already gone
+    storage.delete_file(media.file_path, db)  # no-op (returns False) if the file is already gone
     db.delete(media)
     db.commit()
 
@@ -153,16 +153,17 @@ def download_media(
     key: str = Query(...),
     expires: int = Query(...),
     token: str = Query(...),
+    db: Session = Depends(get_db),
 ):
     """Serves the actual file bytes — the read-side counterpart to
     /api/media/{media_id}/signed-url. Validates the token+expiry before
-    touching disk, exactly as a real presigned-URL download would."""
+    reading storage, exactly as a real presigned-URL download would."""
     if not storage.is_signed_url_valid(key, expires, token):
         raise HTTPException(403, "קישור ההורדה אינו תקף או שפג תוקפו")
 
-    dest = storage.resolve_key(key)
-    if dest is None or not dest.exists():
+    content = storage.read_file(key, db)
+    if content is None:
         raise HTTPException(404, "הקובץ לא נמצא באחסון")
 
     content_type = storage.ALLOWED_CONTENT_TYPES.get(key.rsplit(".", 1)[-1].lower(), "application/octet-stream")
-    return Response(content=dest.read_bytes(), media_type=content_type)
+    return Response(content=content, media_type=content_type)

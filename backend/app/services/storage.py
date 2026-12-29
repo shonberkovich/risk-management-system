@@ -41,9 +41,15 @@ from urllib.parse import quote
 
 from PIL import Image
 from PIL.ExifTags import GPSTAGS, TAGS
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from app.models import StoredFile
 
 # Local directory standing in for the cloud bucket. Gitignored (see .gitignore) —
 # same treatment as backend/.env: environment-specific, not checked into the repo.
+# On the cloud host this directory is wiped on every restart, so it only acts as a cache
+# there: the durable copy of each upload is its Stored_Files row (see upload_file).
 STORAGE_ROOT = Path(__file__).resolve().parent.parent.parent / "media_storage"
 
 # Fictional storage domain already established by seed.py's demo Documents rows
@@ -120,7 +126,9 @@ def resolve_key(storage_key: str) -> Path | None:
     return dest if dest.is_relative_to(root) and dest != root else None
 
 
-def upload_file(file_bytes: bytes, filename: str, entity_type: str, entity_id: int) -> UploadResult:
+def upload_file(
+    file_bytes: bytes, filename: str, entity_type: str, entity_id: int, db: Session | None = None
+) -> UploadResult:
     """Persists file_bytes to the local storage root under
     <entity_type>/<entity_id>/<unique prefix>_<safe filename> (e.g.
     "incidents/42/3f2a…_photo1.jpg") and returns an UploadResult with a
@@ -132,13 +140,19 @@ def upload_file(file_bytes: bytes, filename: str, entity_type: str, entity_id: i
     (e.g. "image.jpg"), and keying by the client name alone made a second upload
     overwrite the first one's bytes, with both rows then pointing at one file (deleting
     either broke the other). The client name is reduced by safe_filename, so it can't
-    climb out of the storage root either."""
+    climb out of the storage root either.
+
+    With `db`, the bytes are also added to that session as a Stored_Files row, which the
+    caller commits together with its own row. Without it (seed.py, which has no session)
+    the file is on disk only."""
     storage_key = f"{entity_type.lower()}s/{entity_id}/{uuid.uuid4().hex}_{safe_filename(filename)}"
     dest = resolve_key(storage_key)
     if dest is None:  # can't happen with a sanitized name; kept as the last line of defense
         raise ValueError(f"storage key escapes the storage root: {storage_key!r}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(file_bytes)
+    if db is not None:
+        db.add(StoredFile(storage_key=storage_key, content=file_bytes))
 
     return UploadResult(
         storage_key=storage_key,
@@ -148,15 +162,33 @@ def upload_file(file_bytes: bytes, filename: str, entity_type: str, entity_id: i
     )
 
 
-def delete_file(storage_key: str) -> bool:
+def read_file(storage_key: str, db: Session) -> bytes | None:
+    """The file's bytes, from disk when it's there (every file uploaded before
+    Stored_Files existed is only there), otherwise from Stored_Files. None when neither
+    has it or the key points outside the storage root."""
+    dest = resolve_key(storage_key)
+    if dest is None:
+        return None
+    if dest.is_file():
+        return dest.read_bytes()
+    return db.scalar(select(StoredFile.content).where(StoredFile.storage_key == storage_key))
+
+
+def delete_file(storage_key: str, db: Session | None = None) -> bool:
     """Removes a previously uploaded file. Returns False (no-op) if it doesn't
     exist, rather than raising — deleting an already-gone file is not an error for
-    the caller (e.g. a retry after a partial failure)."""
+    the caller (e.g. a retry after a partial failure). With `db`, the Stored_Files copy
+    goes too, when the caller commits."""
     dest = resolve_key(storage_key)
-    if dest is None or not dest.exists():
+    if dest is None:
         return False
-    dest.unlink()
-    return True
+    deleted = False
+    if db is not None:
+        deleted = db.execute(delete(StoredFile).where(StoredFile.storage_key == storage_key)).rowcount > 0
+    if dest.exists():
+        dest.unlink()
+        deleted = True
+    return deleted
 
 
 def generate_signed_url(storage_key: str, expires_in_seconds: int = DEFAULT_SIGNED_URL_TTL_SECONDS) -> dict:
