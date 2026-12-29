@@ -819,7 +819,12 @@ class NotificationOut(BaseModel):
     property_ids: list[int]
     value: float
     threshold: float
-    status: str | None = None  # None for a routing preview (not yet "sent"); "simulated" after dispatch
+    # Where it can go: a real internal mailbox, a simulated SMS/PUSH, or nobody.
+    delivery: Literal["inbox", "simulated", "unreachable"]
+    # When this alert last went to this target (naive UTC); None if not in the last 24h.
+    last_sent_at: datetime | None = None
+    # None in a preview; after dispatch: delivered / simulated / undeliverable / failed.
+    status: str | None = None
 
 
 NotificationChannel = Literal["EMAIL", "SMS", "PUSH"]
@@ -862,7 +867,7 @@ class NotificationRecipientUpdate(PartialUpdate):
 
 class NotificationLogOut(BaseModel):
     """One row of the Notification_Log audit trail — a notification that was
-    actually dispatched (status="simulated"), as opposed to NotificationOut which
+    actually dispatched (`status` as in NotificationOut), as opposed to NotificationOut which
     also covers not-yet-sent preview routing. See TODO_SPEC.md §1."""
     log_id: int
     alert_type: Literal["geographic_exposure", "incident_concentration", "critical_incident"]

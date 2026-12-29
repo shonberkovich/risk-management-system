@@ -76,7 +76,7 @@ def test_critical_incident_auto_creates_mitigation_task(client, make_property, m
 
 
 def test_critical_incident_dispatches_alert_to_recipients(client, make_property, make_user, db):
-    """CRITICAL-severity incidents also fire a simulated Push/SMS/Email alert to the
+    """CRITICAL-severity incidents also fire an alert to the
     active Notification_Recipients (TODO_SPEC.md §2, "אוטומציית שטח (ERP & Alerts)"),
     logged as an audit row in Notification_Log — see
     incidents.py::_trigger_critical_incident_ticket ->
@@ -110,7 +110,8 @@ def test_critical_incident_dispatches_alert_to_recipients(client, make_property,
     log_rows = client.get("/api/notifications/log", headers=auth_headers(admin)).json()
     critical_rows = [r for r in log_rows if r["alert_type"] == "critical_incident"]
     assert len(critical_rows) == 2  # one recipient x two channels (EMAIL, SMS)
-    assert all(r["status"] == "simulated" for r in critical_rows)
+    # No RISK_OFFICER user exists, so the email has nobody to reach.
+    assert {r["channel"]: r["status"] for r in critical_rows} == {"EMAIL": "undeliverable", "SMS": "simulated"}
     assert all(incident_code in r["title"] or incident_code in r["message"] for r in critical_rows)
 
 

@@ -127,13 +127,9 @@ class Settings(BaseSettings):
     force_https: bool = False
 
     # --- Notifications (services/notifications.py) ---
-    # Real Email/SMS/Push delivery is out of scope for this course demo (no SendGrid/Twilio/
-    # FCM account, no credentials to put here) — dispatch is always simulated (logged, not
-    # actually sent), see notifications.py module docstring. This flag doesn't toggle "real vs
-    # simulated" (there's only ever simulated); it's an operational kill-switch so the dispatch
-    # endpoint can be turned off (e.g. during a demo, or if alert volume is noisy) without
-    # touching code, the same graceful-degradation shape as sso_enabled and the ANTHROPIC_API_KEY
-    # check in routers/ai.py — degrade to a clean 503 rather than silently no-op.
+    # Operational kill-switch: turns alert sending off (preview/dispatch return a clean 503,
+    # critical-incident alerts are skipped) without touching code. It doesn't toggle "real vs
+    # simulated": EMAIL always goes to internal inboxes, SMS/PUSH are always simulated.
     notifications_enabled: bool = True
 
     @model_validator(mode="after")

@@ -1,57 +1,32 @@
-"""Cross-channel alert notification engine. Pure calculation/routing layer, no LLM
-calls here (mirrors kpi.py / cashflow.py / retention.py) — and, importantly, no real
-Email/SMS/Push delivery either.
+"""Cross-channel alert notification engine: who should be told about an alert, over
+which channel, and what became of each notification. No LLM calls.
 
-The core question this answers: given an alert — either a threshold-crossing one from
-kpi.calculate_alerts, or a single CRITICAL-incident alert (build_critical_incident_alert,
-TODO_SPEC.md §2 "אוטומציית שטח") — who should be told, and over which channel(s)? Real
-outbound delivery (an actual SendGrid/Twilio/FCM integration) is explicitly out of
-scope for this course demo — there's no provider account, no credentials in
-backend/.env, and no delivery-status webhook handling. Instead, dispatch_notifications()
-/dispatch_critical_incident_alert() build the same routed notification records a real
-integration would hand off to a provider, and "send" them by logging (status
-"simulated") — demonstrating a working routing/fan-out mechanism without pretending to
-be a production paging system. The *triggering* (when a dispatch happens — on a manual
-POST /api/notifications/dispatch call, or automatically on a CRITICAL incident) is real;
-only the last-mile delivery is simulated.
+Alerts are either threshold-crossing ones (kpi.calculate_alerts), sent manually via
+POST /api/notifications/dispatch, or a single CRITICAL-incident alert
+(build_critical_incident_alert), sent automatically when such an incident is reported.
 
-This mirrors how routers/ai.py degrades gracefully without an ANTHROPIC_API_KEY: the
-feature is fully exercised end-to-end, just without an external side effect at the end.
+Channels:
+- EMAIL is really delivered, but only inside the app: each notification becomes an
+  internal message in a real user's Emails inbox (services/email.send_email), sent by
+  a fixed "system" user that can never log in. Nothing goes to outside addresses.
+- SMS/PUSH are simulated (logged only): there is no provider account in this demo.
 
-TODO_SPEC.md "משימה 20" step 2 — dispatch->internal-email bridge: real outbound
-delivery is still out of scope (see above), but *internal* delivery no longer is —
-this app now has a real internal mailbox (services/email.py). So alongside the
-simulated log + Notification_Log row every dispatched notification already got
-(_send_and_log, unchanged), `_bridge_to_internal_inbox` below additionally creates a
-genuine `Email`/`Email_Recipients` row in an *internal* recipient's own INBOX for
-every EMAIL-channel notification, so a risk_manager/cfo/etc. who is also a real
-Users row actually sees the alert show up in Emails.tsx, not just in a log file only
-an ops engineer would ever tail. "Internal" here means "this Recipient's `email`
-matches an existing `Users.email` row" — routing still comes entirely from
-Notification_Recipients/DEFAULT_RECIPIENTS as before; this only asks, for each
-already-routed EMAIL notification, "does that address happen to belong to a real
-system user?" and if so, mirrors it into their inbox too. A recipient whose email
-doesn't match any User (an external distribution address, or the DEFAULT_RECIPIENTS
-fallback's example.local addresses) simply never gets the internal-email step —
-still fully covered by the simulated-log/Notification_Log behavior alone, unchanged.
+EMAIL routing resolves each Notification_Recipients row to people: the active user
+whose Users.email equals the row's email or, when there is none (e.g. a generic
+"risk.manager@..." address), every active user holding the row's role. Each person
+gets one email per alert however many rows resolve to them.
 
-Only the EMAIL channel is bridged (never SMS/PUSH) — a single alert fanned out to a
-recipient on multiple channels must not produce multiple duplicate inbox emails for
-the one alert; EMAIL is the one channel an internal inbox message is a faithful
-stand-in for.
-
-Privacy (TODO_SPEC.md "משימה 20" step 5): this bridge sends through
-`services/email.send_email` — the exact same function, same `Email_Recipients`
-fan-out, same RBAC (`routers/emails.py`'s mailbox-ownership checks) as any
-person-to-person email. There is no direct DB write here that hands a recipient's
-inbox contents to anyone who wasn't already an addressed recipient; the sender is a
-fixed, non-interactive "system" `Users` row (see `_get_or_create_system_user`) that
-can never log in (NULL password_hash), not a real person's account, and the message
-itself only ever contains the same title/message text already written to
-Notification_Log — never any other user's private mail content.
+`delivery` says where a notification can go, `status` what happened when it was sent:
+    inbox       -> "delivered", or "failed" if creating the internal email failed
+    unreachable -> "undeliverable" (an EMAIL recipient that resolves to nobody)
+    simulated   -> "simulated"
+Every sent record is also written to Notification_Log. A manual dispatch skips
+notifications already delivered/simulated within RESEND_WINDOW unless forced.
 """
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from html import escape
 
 from sqlalchemy import select
@@ -64,8 +39,7 @@ from app.services.kpi import calculate_alerts
 
 logger = logging.getLogger("rmis.notifications")
 
-# TODO_SPEC.md "משימה 20" step 2 — the fixed sender for every system-generated
-# internal email this bridge creates. Matched by email against Users (not by a
+# The fixed sender of every system-generated internal email. Matched by email against Users (not by a
 # hardcoded id), so it's found whether it came from app/seed.py's demo data or was
 # lazily created by `_get_or_create_system_user` below on a DB that was never
 # reseeded after this feature landed (mirrors `_load_recipients`'s own
@@ -79,6 +53,11 @@ SYSTEM_USER_ROLE = "SYSTEM"
 
 SEVERITY_RANK = {"critical": 0, "warning": 1}
 CHANNELS = ("EMAIL", "SMS", "PUSH")
+
+# How long an already-sent alert is not sent again to the same target.
+RESEND_WINDOW = timedelta(hours=24)
+# Log statuses that count as "already sent"; failed/undeliverable ones are retried.
+SENT_STATUSES = ("delivered", "simulated")
 
 
 @dataclass
@@ -146,36 +125,90 @@ def _load_recipients(db: Session) -> list[Recipient]:
     ]
 
 
-def _route_alerts(alerts: list[dict], recipients: list[Recipient]) -> list[dict]:
-    """Fans a list of already-computed alerts out to every recipient subscribed at
-    that severity, on every channel that recipient supports. Returns one notification
-    record per (alert, recipient, channel) combination — not yet "sent", just routed.
-    Shared by build_notifications (aggregate threshold alerts from kpi.calculate_alerts)
-    and dispatch_critical_incident_alert (a single per-incident alert) so both go
-    through the same routing rules."""
+def _load_active_users(db: Session) -> Sequence[models.User]:
+    """Everyone an EMAIL notification can reach (the system sender is not a person)."""
+    return db.scalars(
+        select(models.User)
+        .where(models.User.is_active == True, models.User.role != SYSTEM_USER_ROLE)  # noqa: E712
+        .order_by(models.User.user_id)
+    ).all()
+
+
+def _resolve_users(recipient: Recipient, users: Sequence[models.User]) -> list[models.User]:
+    """The user with the recipient's email, else every user with its role. Compared
+    case-insensitively: older recipient rows hold lowercase roles."""
+    email = recipient.email.strip().lower()
+    by_email = [u for u in users if u.email.lower() == email]
+    return by_email or [u for u in users if u.role.upper() == recipient.role.upper()]
+
+
+def _route_alerts(
+    alerts: list[dict], recipients: list[Recipient], users: Sequence[models.User] = ()
+) -> list[dict]:
+    """Fans alerts out to every recipient subscribed at that severity: one record per
+    resolved user for EMAIL, one per recipient for SMS/PUSH. Not yet sent, just routed.
+    `users` are the candidates for EMAIL resolution (see _load_active_users)."""
+    resolved = [(r, _resolve_users(r, users) if "EMAIL" in r.channels else []) for r in recipients]
+
     notifications: list[dict] = []
     for alert in alerts:
-        for recipient in recipients:
+        emailed: set[int] = set()  # users already getting this alert by EMAIL
+        for recipient, people in resolved:
             if SEVERITY_RANK[alert["severity"]] > SEVERITY_RANK[recipient.min_severity]:
                 continue  # alert too low-severity for this recipient's subscription
             for channel in recipient.channels:
-                contact = recipient.email if channel in ("EMAIL",) else recipient.phone
-                notifications.append({
-                    "recipient_role": recipient.role,
-                    "recipient_name": recipient.display_name,
-                    "channel": channel,
-                    "contact": contact,
-                    "alert_type": alert["alert_type"],
-                    "severity": alert["severity"],
-                    "title": alert["title"],
-                    "message": alert["message"],
-                    "property_ids": alert["property_ids"],
-                    "value": alert["value"],
-                    "threshold": alert["threshold"],
-                })
+                # (name, contact, user_id, delivery) of everyone this channel leads to
+                if channel != "EMAIL":
+                    targets = [(recipient.display_name, recipient.phone, None, "simulated")]
+                elif people:
+                    targets = [(u.full_name, u.email, u.user_id, "inbox") for u in people if u.user_id not in emailed]
+                    emailed.update(u.user_id for u in people)
+                else:
+                    targets = [(recipient.display_name, recipient.email, None, "unreachable")]
+                for name, contact, user_id, delivery in targets:
+                    notifications.append({
+                        "recipient_role": recipient.role.upper(),
+                        "recipient_name": name,
+                        "channel": channel,
+                        "contact": contact,
+                        "user_id": user_id,
+                        "delivery": delivery,
+                        "last_sent_at": None,
+                        "alert_type": alert["alert_type"],
+                        "severity": alert["severity"],
+                        "title": alert["title"],
+                        "message": alert["message"],
+                        "property_ids": alert["property_ids"],
+                        "value": alert["value"],
+                        "threshold": alert["threshold"],
+                    })
 
     notifications.sort(key=lambda n: SEVERITY_RANK[n["severity"]])
     return notifications
+
+
+def _send_key(alert_type, property_ids, value, severity, channel, contact) -> tuple:
+    """Identity of "this alert to this target". The value is rounded to the scale of
+    Notification_Log.value, so a stored row equals the alert it came from."""
+    return (
+        alert_type, tuple(sorted(int(pid) for pid in property_ids)), round(float(value), 4),
+        severity, channel, contact.strip().lower(),
+    )
+
+
+def _recently_sent(db: Session) -> dict[tuple, datetime]:
+    """_send_key -> latest sent_at, for everything sent within RESEND_WINDOW."""
+    log = models.NotificationLog
+    rows = db.execute(
+        select(log.alert_type, log.property_ids, log.value, log.severity, log.channel, log.contact, log.sent_at)
+        .where(log.sent_at >= models.utcnow() - RESEND_WINDOW, log.status.in_(SENT_STATUSES))
+        .order_by(log.sent_at)
+    ).all()
+    return {
+        _send_key(r.alert_type, [p for p in r.property_ids.split(",") if p.strip()],
+                  r.value, r.severity, r.channel, r.contact): r.sent_at
+        for r in rows
+    }
 
 
 def build_notifications(
@@ -184,23 +217,30 @@ def build_notifications(
     geo_exposure_threshold_ratio: float | None = None,
     incident_concentration_threshold: int | None = None,
 ) -> list[dict]:
-    """Runs kpi.calculate_alerts (optionally with overridden, configurable thresholds
-    — see kpi.calculate_alerts docstring) and routes each alert via _route_alerts.
-    Not yet "sent", just routed; see dispatch_notifications for the simulated-send
-    step.
+    """Runs kpi.calculate_alerts (optionally with overridden thresholds) and routes each
+    alert, without sending. `last_sent_at` is set on records already sent to the same
+    target within RESEND_WINDOW.
 
     recipients defaults to the active Notification_Recipients rows (via
     _load_recipients); pass a custom list to test different routing configurations
     without touching the DB."""
     recipients = _load_recipients(db) if recipients is None else recipients
     alerts = calculate_alerts(db, geo_exposure_threshold_ratio, incident_concentration_threshold)
-    return _route_alerts(alerts, recipients)
+    notifications = _route_alerts(alerts, recipients, _load_active_users(db))
+    if notifications:
+        sent = _recently_sent(db)
+        for n in notifications:
+            if n["delivery"] == "unreachable":
+                continue  # never reached anyone, whatever an old "simulated" log row says
+            n["last_sent_at"] = sent.get(_send_key(
+                n["alert_type"], n["property_ids"], n["value"], n["severity"], n["channel"], n["contact"]
+            ))
+    return notifications
 
 
 def _get_or_create_system_user(db: Session) -> models.User:
     """Looks up the fixed system sender by `SYSTEM_USER_EMAIL`, creating it if this
-    DB was never reseeded after TODO_SPEC.md "משימה 20" landed (see module
-    docstring / app/seed.py's own insert of this same row for the normal case).
+    DB was never reseeded since it was introduced (app/seed.py inserts this same row).
     `password_hash=None`/`is_active=False` so this row can never actually log in
     (services.auth.verify_password treats a NULL hash as "never matches") — it
     exists only to be `Email.sender_id` for system-generated mail, never a real
@@ -221,70 +261,46 @@ def _get_or_create_system_user(db: Session) -> models.User:
     return user
 
 
-def _internal_user_for_contact(db: Session, contact: str) -> models.User | None:
-    """Is `contact` (a routed notification's EMAIL-channel address) an internal
-    system user? Matched against `Users.email` — see module docstring for why this,
-    not a `user_id` on `Recipient`/`NotificationRecipient`, is what "internal"
-    means here (those rows are role/email/phone routing config, same shape whether
-    or not the address happens to also be a real employee's login)."""
-    return db.scalar(select(models.User).where(models.User.email == contact))
-
-
-def _bridge_to_internal_inbox(db: Session, notifications: list[dict]) -> None:
-    """TODO_SPEC.md "משימה 20" step 2 — for every already-"sent" (simulated)
-    EMAIL-channel notification whose `contact` matches a real internal `Users.email`,
-    also creates a genuine internal `Email` in that user's INBOX via
-    `services/email.send_email` (see module docstring for the privacy rationale).
-    Purely additive: never mutates or skips the simulated-log/Notification_Log
-    behavior `_send_and_log` already performed above this call — a notification
-    with no matching internal user is simply left as simulated-log-only, exactly
-    as before this feature existed.
-
-    The system sender is looked up/created lazily (only once real work is needed,
-    not on every dispatch call that happens to route zero EMAIL notifications) so
-    a DB that never triggers this path never gains an extra Users row for nothing."""
-    system_user: models.User | None = None
-    for n in notifications:
-        if n["channel"] != "EMAIL":
-            continue
-        recipient_user = _internal_user_for_contact(db, n["contact"])
-        if recipient_user is None:
-            continue
-        if system_user is None:
-            system_user = _get_or_create_system_user(db)
-        if recipient_user.user_id == system_user.user_id:
-            continue  # never mail the system account itself
-
-        body_html = f"<p>{escape(n['message'])}</p>"
+def _deliver_to_inbox(db: Session, n: dict) -> str:
+    """Creates the internal email for one "inbox" notification and returns its status.
+    A failure is contained here, so it can't take the other notifications down."""
+    try:
+        sender = _get_or_create_system_user(db)
         email_service.send_email(
             db,
-            system_user.user_id,
-            EmailCreate(to=[recipient_user.user_id], subject=n["title"], body_html=body_html),
+            sender.user_id,
+            EmailCreate(to=[n["user_id"]], subject=n["title"], body_html=f"<p>{escape(n['message'])}</p>"),
             is_system_email=True,
         )
+    except Exception:
+        db.rollback()
+        logger.exception("Internal alert email to user %s failed", n["user_id"])
+        return "failed"
+    return "delivered"
 
 
 def _send_and_log(db: Session, notifications: list[dict]) -> list[dict]:
-    """"Sends" each already-routed notification record. Real delivery is out of scope
-    (see module docstring), so sending is simulated: each notification is logged at
-    WARNING (critical) or INFO (warning) level and returned with status="simulated".
-    A real integration would swap the logger.log call below for an actual
-    SendGrid/Twilio/FCM API call, keeping the routing step unchanged.
-
-    Every "sent" record is also persisted to Notification_Log (models.NotificationLog)
-    as an audit trail — see TODO_SPEC.md §1, "טבלת Notification_Log" — independent of
-    the in-process `logger.log` call above, which is not queryable after the process
-    exits. Shared by dispatch_notifications and dispatch_critical_incident_alert."""
+    """Sends each routed record (see module docstring for what that means per channel),
+    sets its `status`, and writes it to Notification_Log."""
     sent_at = models.utcnow()
     for n in notifications:
+        if n["delivery"] == "inbox":
+            n["status"] = _deliver_to_inbox(db, n)
+        else:
+            n["status"] = "undeliverable" if n["delivery"] == "unreachable" else "simulated"
+        if n["status"] in SENT_STATUSES:
+            n["last_sent_at"] = sent_at
+
         level = logging.WARNING if n["severity"] == "critical" else logging.INFO
         logger.log(
             level,
-            "[SIMULATED %s] to %s (%s) via %s: %s — %s",
-            n["severity"].upper(), n["recipient_name"], n["contact"], n["channel"], n["title"], n["message"],
+            "[%s %s] to %s (%s) via %s: %s — %s",
+            n["status"].upper(), n["severity"], n["recipient_name"], n["contact"], n["channel"], n["title"], n["message"],
         )
-        n["status"] = "simulated"
-        db.add(models.NotificationLog(
+
+    # Added only after all sending: a failed email's rollback would discard pending rows.
+    db.add_all([
+        models.NotificationLog(
             alert_type=n["alert_type"],
             severity=n["severity"],
             recipient_role=n["recipient_role"],
@@ -298,15 +314,11 @@ def _send_and_log(db: Session, notifications: list[dict]) -> list[dict]:
             threshold=n["threshold"],
             status=n["status"],
             sent_at=sent_at,
-        ))
+        )
+        for n in notifications
+    ])
     if notifications:
         db.commit()
-
-    # TODO_SPEC.md "משימה 20" step 2 — additive, after the simulated-log/
-    # Notification_Log behavior above (unchanged) has already committed. See
-    # `_bridge_to_internal_inbox`'s own docstring.
-    _bridge_to_internal_inbox(db, notifications)
-
     return notifications
 
 
@@ -315,11 +327,15 @@ def dispatch_notifications(
     recipients: list[Recipient] | None = None,
     geo_exposure_threshold_ratio: float | None = None,
     incident_concentration_threshold: int | None = None,
+    force: bool = False,
 ) -> list[dict]:
-    """build_notifications, then _send_and_log."""
+    """build_notifications, then send. Records already sent within RESEND_WINDOW are
+    skipped unless `force`; returns only what was actually sent."""
     notifications = build_notifications(
         db, recipients, geo_exposure_threshold_ratio, incident_concentration_threshold
     )
+    if not force:
+        notifications = [n for n in notifications if n["last_sent_at"] is None]
     return _send_and_log(db, notifications)
 
 
@@ -347,12 +363,11 @@ def dispatch_critical_incident_alert(
     incident: models.Incident,
     recipients: list[Recipient] | None = None,
 ) -> list[dict]:
-    """Routes+"sends" (see module docstring) a single critical_incident alert for
-    `incident` to the active Notification_Recipients — the Push/SMS side of
-    TODO_SPEC.md §2 "אוטומציית שטח (ERP & Alerts)". Caller
-    (routers/incidents.py::_trigger_critical_incident_ticket) is responsible for
+    """Routes and sends one critical_incident alert to the active
+    Notification_Recipients. Never deduplicated: every incident is its own event.
+    Caller (routers/incidents.py::_trigger_critical_incident_ticket) is responsible for
     checking settings.notifications_enabled first and for the incident already being
     committed (has a property_id/incident_code)."""
     recipients = _load_recipients(db) if recipients is None else recipients
-    notifications = _route_alerts([build_critical_incident_alert(incident)], recipients)
+    notifications = _route_alerts([build_critical_incident_alert(incident)], recipients, _load_active_users(db))
     return _send_and_log(db, notifications)

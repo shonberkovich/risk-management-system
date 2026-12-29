@@ -377,7 +377,7 @@ class NotificationRecipient(Base):
 class NotificationLog(Base):
     """Audit trail of notifications actually dispatched by
     services/notifications.dispatch_notifications — one row per (alert, recipient,
-    channel) combination that was "sent" (simulated, see that module's docstring).
+    channel) combination that was sent (see that module's docstring for `status`).
     Write-only from the app's perspective at dispatch time; read via
     GET /api/notifications/log (TODO_SPEC.md §1, "טבלת Notification_Log"). Distinct
     from Notification_Recipients (who *can* be paged) — this is what was actually

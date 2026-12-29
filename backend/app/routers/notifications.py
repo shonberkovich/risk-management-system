@@ -12,7 +12,7 @@ router = APIRouter(prefix="/api/notifications", tags=["notifications"])
 
 # Same finance+risk-facing role set as the ERP/economics endpoints: alert routing
 # includes CFO-relevant thresholds (e.g. geographic exposure), not just operational
-# risk data, and triggering a (simulated) dispatch is closer to an admin action than
+# risk data, and triggering a dispatch is closer to an admin action than
 # a field-worker concern.
 _NOTIFICATIONS_ROLES = ("RISK_MANAGER", "CFO", "ADMIN")
 
@@ -35,26 +35,25 @@ def preview_notifications(
     db: Session = Depends(get_db),
     _user: models.User = Depends(require_roles(*_NOTIFICATIONS_ROLES)),
 ):
-    """Routes the current threshold-crossing alerts (kpi.calculate_alerts) to
-    DEFAULT_RECIPIENTS/channels without "sending" anything — see
-    services/notifications.build_notifications. Useful for checking who would be
-    paged, and over which channel, before actually triggering a dispatch."""
+    """Who would get the current threshold-crossing alerts, over which channel, whether
+    each can be reached (`delivery`), and when it last went to them (`last_sent_at`).
+    Sends nothing — see services/notifications.build_notifications."""
     _check_enabled()
     return notifications.build_notifications(db)
 
 
 @router.post("/dispatch", response_model=list[schemas.NotificationOut])
 def dispatch_notifications(
+    force: bool = Query(False, description="Send even what was already sent in the last 24 hours"),
     db: Session = Depends(get_db),
     _user: models.User = Depends(require_roles(*_NOTIFICATIONS_ROLES)),
 ):
-    """Routes and "sends" the current threshold-crossing alerts — see
-    services/notifications.dispatch_notifications for why sending is simulated
-    (logged at WARNING/INFO by severity, status="simulated") rather than hitting a
-    real SendGrid/Twilio/FCM provider. Stateless like erp.post_claim_receipts: no
-    dispatched-flag, so calling this again re-sends the same still-open alerts."""
+    """Sends the current threshold-crossing alerts: EMAIL to the recipients' internal
+    inboxes, SMS/PUSH simulated (see services/notifications.py). Alerts already sent to
+    the same target in the last 24 hours are skipped unless `force`; the response holds
+    only what was sent now, so it can be empty."""
     _check_enabled()
-    return notifications.dispatch_notifications(db)
+    return notifications.dispatch_notifications(db, force=force)
 
 
 def _log_to_out(log: models.NotificationLog) -> schemas.NotificationLogOut:
@@ -62,7 +61,7 @@ def _log_to_out(log: models.NotificationLog) -> schemas.NotificationLogOut:
         log_id=log.log_id,
         alert_type=log.alert_type,
         severity=log.severity,
-        recipient_role=log.recipient_role,
+        recipient_role=log.recipient_role.upper(),  # older rows are lowercase
         recipient_name=log.recipient_name,
         channel=log.channel,
         contact=log.contact,
@@ -97,7 +96,7 @@ def list_notification_log(
 def _recipient_to_out(recipient: models.NotificationRecipient) -> schemas.NotificationRecipientOut:
     return schemas.NotificationRecipientOut(
         recipient_id=recipient.recipient_id,
-        role=recipient.role,
+        role=recipient.role.upper(),  # older rows are lowercase
         display_name=recipient.display_name,
         email=recipient.email,
         phone=recipient.phone,

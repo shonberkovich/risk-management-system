@@ -401,7 +401,7 @@ def calculate_alerts(
             "alert_type": "incident_concentration",
             "severity": "critical" if count >= incident_concentration_threshold + 2 else "warning",
             "title": "ריכוז אירועים פתוחים בנכס",
-            "message": f'לנכס "{name}" יש {count} אירועים פתוחים במקביל, מעל הסף המוגדר ({incident_concentration_threshold}).',
+            "message": f'לנכס "{name}" יש {count} אירועים פתוחים במקביל, והוא הגיע לסף המוגדר ({incident_concentration_threshold}).',
             "property_ids": [property_id],
             "value": float(count),
             "threshold": float(incident_concentration_threshold),
