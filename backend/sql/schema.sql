@@ -16,6 +16,7 @@ GO
 -- Drop all tables up front, in dependency order (children before parents),
 -- so re-running this script is always safe regardless of FK constraints.
 -- ============================================================================
+IF OBJECT_ID('dbo.Stored_Files', 'U') IS NOT NULL DROP TABLE dbo.Stored_Files;
 IF OBJECT_ID('dbo.Email_Rules', 'U') IS NOT NULL DROP TABLE dbo.Email_Rules;
 IF OBJECT_ID('dbo.Email_Labels', 'U') IS NOT NULL DROP TABLE dbo.Email_Labels;
 IF OBJECT_ID('dbo.Labels', 'U') IS NOT NULL DROP TABLE dbo.Labels;
@@ -648,4 +649,19 @@ CREATE TABLE dbo.Email_Rules (
 );
 GO
 CREATE INDEX IX_EmailRules_User ON dbo.Email_Rules(user_id);
+GO
+
+-- ============================================================================
+-- Stored_Files — the bytes of every uploaded file, keyed by the storage_key held
+-- in Documents.s3_url / Incident_Media.file_path / Email_Attachments.file_path
+-- (see app/services/storage.py: the cloud server's disk doesn't survive restarts).
+-- NONCLUSTERED unique key: NVARCHAR(500) is over the 900-byte clustered limit.
+-- ============================================================================
+CREATE TABLE dbo.Stored_Files (
+    id              BIGINT IDENTITY(1,1) PRIMARY KEY,
+    storage_key     NVARCHAR(500) NOT NULL,
+    content         VARBINARY(MAX) NOT NULL,
+    created_at      DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT UQ_StoredFiles_StorageKey UNIQUE NONCLUSTERED (storage_key)
+);
 GO

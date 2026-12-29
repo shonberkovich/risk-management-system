@@ -1,30 +1,31 @@
-# Wakes the free Render service for the day and keeps pinging it 07:30-20:00 Israel
-# time. Render spins a free service down after 15 idle minutes, and a sleeping server
-# can't wake itself, so the morning wake-up has to come from outside. While it's up,
-# backend/app/services/keepalive.py also self-pings; this workflow is the backup for
-# that (GitHub may delay scheduled runs, so the two overlap on purpose).
+# Backup for backend/app/services/keepalive.py, which keeps the free Render service awake
+# by pinging itself: if the service ever does go to sleep, the next run wakes it. GitHub
+# delays and drops scheduled runs (a 10-minute schedule ran 1-5 times a day), so this
+# can't be the main mechanism.
 name: keep-alive
 
 on:
   schedule:
-    # UTC. Covers 07:30-20:00 Israel time in both summer (UTC+3) and winter (UTC+2);
-    # the step below skips runs outside that window.
-    - cron: "*/10 4-18 * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
+
+permissions:
+  actions: write
 
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Ping /api/health during Israel daytime
+      # GitHub disables schedules in a public repo after 60 days without a commit;
+      # enabling the workflow again from inside each run restarts that countdown.
+      - name: Keep this schedule enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable"
+      - name: Ping /api/health
+        if: always()
         env:
           RMIS_URL: ${{ vars.RMIS_URL || 'https://rmis-j48m.onrender.com' }}
-        run: |
-          now=$(TZ=Asia/Jerusalem date +%H%M)
-          if [ "$now" -lt 0730 ] || [ "$now" -ge 2000 ]; then
-            echo "Outside 07:30-20:00 Israel time ($now), skipping."
-            exit 0
-          fi
-          # A cold start takes ~1 minute, hence the long timeout and retries.
-          curl -fsS --retry 3 --retry-delay 20 --max-time 120 "$RMIS_URL/api/health"
+        # A cold start takes ~1 minute, hence the long timeout and retries.
+        run: curl -fsS --retry 3 --retry-delay 20 --max-time 120 "$RMIS_URL/api/health"

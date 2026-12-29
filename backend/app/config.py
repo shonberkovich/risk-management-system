@@ -36,15 +36,11 @@ class Settings(BaseSettings):
     scheduled_email_poll_seconds: int = 30
 
     # Keep-alive heartbeat (services/keepalive.py): GETs <keepalive_url>/api/health every
-    # keepalive_interval_seconds, only between the start/end hours in keepalive_timezone,
-    # so a free Render service doesn't spin down during the day but may sleep at night.
+    # keepalive_interval_seconds, around the clock, so a free Render service never spins down.
     # Empty = falls back to Render's own RENDER_EXTERNAL_URL; neither set = off (local dev).
     keepalive_url: str = ""
     render_external_url: str = ""
     keepalive_interval_seconds: int = 600
-    keepalive_start_hour: int = 8
-    keepalive_end_hour: int = 20
-    keepalive_timezone: str = "Asia/Jerusalem"
 
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-opus-5"

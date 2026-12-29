@@ -320,3 +320,43 @@ def test_download_missing_file_after_delete_returns_404(client, make_user, make_
         params={"key": fresh["storage_key"], "expires": fresh["expires_at"], "token": fresh["token"]},
     )
     assert resp.status_code == 404
+
+
+def test_uploads_survive_a_wiped_disk(client, db, make_user, tmp_path, monkeypatch):
+    """The cloud host's disk is emptied on every restart: a file must still download
+    from the database, and deleting it must remove that copy too."""
+    from datetime import datetime
+
+    from app import models
+    from app.services import storage
+    from tests.conftest import auth_headers
+
+    monkeypatch.setattr(storage, "STORAGE_ROOT", tmp_path / "before")
+    headers = auth_headers(make_user(role="ADMIN"))
+    db.add(models.Property(
+        property_id=1, property_code="P-1", name="נכס", address="כתובת", region="דרום",
+        latitude=31.0, longitude=34.0, asset_type="WAREHOUSE", replacement_value=1, book_value=1,
+    ))
+    db.flush()
+    db.add(models.Incident(
+        incident_id=1, incident_code="INC-1", property_id=1, reported_by_user_id=1,
+        incident_timestamp=datetime(2026, 1, 1), hazard_type="FIRE", severity_level="LOW",
+        operational_impact="FULL_OPERATION", initial_estimated_loss=0, description="בדיקה", status="NEW",
+    ))
+    db.commit()
+    media = client.post("/api/incidents/1/media", files={"file": ("תמונה.pdf", b"PHOTO")}, headers=headers).json()
+    document = client.post(
+        "/api/documents/entity/INCIDENT/1?doc_type=PHOTO", files={"file": ("a.pdf", b"DOC")}, headers=headers
+    ).json()
+
+    monkeypatch.setattr(storage, "STORAGE_ROOT", tmp_path / "after")
+    for path, body in (
+        (f"/api/media/{media['media_id']}", b"PHOTO"),
+        (f"/api/documents/{document['document_id']}", b"DOC"),
+    ):
+        url = client.get(f"{path}/signed-url", headers=headers).json()["download_url"]
+        response = client.get(url)
+        assert (response.status_code, response.content) == (200, body)
+        assert client.delete(path, headers=headers).status_code == 204
+        assert client.get(url).status_code == 404
+    assert db.query(models.StoredFile).count() == 0
